@@ -28,16 +28,19 @@ local ENGLISH_DESCRIPTION =
   "Audio Ducking Studio is a fast, 100% offline audio mixing and auto-ducking extension built for Jieshuo Screen Reader.\n\n" ..
   "Key Features:\n" ..
   "- Combines your main voice audio with any background music.\n" ..
-  "- Automatically lowers background music when you speak and smoothly raises it during silence.\n" ..
-  "- Adds a 1.5-second background music intro before your voice starts and a 1.5-second outro after your voice ends.\n" ..
+  "- Instant Audio Ducking: Automatically lowers background music as soon as you speak and smoothly raises it during pauses or after your voice ends.\n" ..
+  "- Smooth Intro Fade-In: Music gradually rises from silence (1.0s to 3.0s) before your voice starts.\n" ..
+  "- Custom Outro Duration: Choose how long music plays at normal volume after your voice ends (3s, 5s, 7s, or 10s).\n" ..
+  "- Smooth Outro Fade-Out: Music gradually fades out to silence (1.0s to 3.0s) for a clean, professional ending.\n" ..
+  "- 1-Tap Presets: Instant modes for Storytelling, Podcast, and Fast Shorts.\n" ..
+  "- Voice Sensitivity Control: High, Medium, or Low detection to match quiet voices or noisy rooms.\n" ..
   "- Automatically loops background music if it is shorter than your main audio.\n" ..
-  "- Customizable Ducking Settings directly on the home screen: Audio Ducking Percentage (10% to 80%), Silence Duration (0.2s to 2.0s), Gradual Fade Down (0.1s to 1.0s), and Gradual Fade Up (0.3s to 1.5s).\n" ..
-  "- Built-in Diagnostic Report in Settings to inspect device details, feature health, and error logs.\n\n" ..
+  "- Built-in Diagnostic Report in Settings to inspect device details, settings, and error logs.\n\n" ..
   "How To Use:\n" ..
   "1. Tap Audio to choose your main voice recording, then tap Done.\n" ..
   "2. Tap BG Music to choose your background music track, then tap Done.\n" ..
   "3. Adjust Voice Volume (default 100%) and Music Volume (default 50%).\n" ..
-  "4. Tap Ducking to customize ducking percentage, silence duration, fade down, and fade up.\n" ..
+  "4. Tap Ducking Settings to pick a preset or customize ducking, sensitivity, intro fade-in, outro duration, and fade-out.\n" ..
   "5. Tap Create and wait for progress to reach 100%.\n" ..
   "6. Once generated, use Play/Pause to listen, Save to store in Music/AudioDucking, or Share directly to WhatsApp and other apps."
 
@@ -54,18 +57,26 @@ local function addLog(msg)
 end
 
 local prefs = ctx.getSharedPreferences("AudioDuckingStudioPrefs", Context.MODE_PRIVATE)
-local duckPct = prefs.getInt("duckPct", 20)        -- Default: 20%
-local silenceMs = prefs.getInt("silenceMs", 500)   -- Default: 0.5s
-local fadeDownMs = prefs.getInt("fadeDownMs", 300) -- Default: 0.3s
-local fadeUpMs = prefs.getInt("fadeUpMs", 600)     -- Default: 0.6s
+local duckPct = prefs.getInt("duckPct", 20)                 -- Default: 20%
+local voiceThreshold = prefs.getInt("voiceThreshold", 450)  -- Default: 450 (Medium)
+local silenceMs = prefs.getInt("silenceMs", 500)            -- Default: 0.5s
+local fadeDownMs = prefs.getInt("fadeDownMs", 300)          -- Default: 0.3s
+local fadeUpMs = prefs.getInt("fadeUpMs", 600)              -- Default: 0.6s
+local introFadeInMs = prefs.getInt("introFadeInMs", 1000)   -- Default: 1.0s
+local outroDurMs = prefs.getInt("outroDurMs", 5000)         -- Default: 5.0s
+local outroFadeOutMs = prefs.getInt("outroFadeOutMs", 2000) -- Default: 2.0s
 
 local function saveDuckingPrefs()
   pcall(function()
     local ed = prefs.edit()
     ed.putInt("duckPct", duckPct)
+    ed.putInt("voiceThreshold", voiceThreshold)
     ed.putInt("silenceMs", silenceMs)
     ed.putInt("fadeDownMs", fadeDownMs)
     ed.putInt("fadeUpMs", fadeUpMs)
+    ed.putInt("introFadeInMs", introFadeInMs)
+    ed.putInt("outroDurMs", outroDurMs)
+    ed.putInt("outroFadeOutMs", outroFadeOutMs)
     ed.apply()
   end)
 end
@@ -73,14 +84,6 @@ end
 -- ==========================================
 -- HELPERS
 -- ==========================================
-local function speak(msg)
-  pcall(function()
-    if service and service.speak then
-      service.speak(tostring(msg))
-    end
-  end)
-end
-
 local function toast(msg)
   pcall(function()
     Toast.makeText(ctx, tostring(msg), Toast.LENGTH_SHORT).show()
@@ -98,30 +101,29 @@ local function formatSec(ms)
   return string.format("%.1f sec", ms / 1000.0)
 end
 
-local function focusViewForJieshuo(view)
-  pcall(function()
-    view.requestFocus()
-    view.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, nil)
-    view.sendAccessibilityEvent(AccessibilityEvent.TYPE_VIEW_FOCUSED)
-  end)
+local function getSensitivityLabel(val)
+  if val <= 250 then return "High (Quiet Voice)"
+  elseif val >= 750 then return "Low (Noisy Room)"
+  else return "Medium (Default)" end
 end
+
+-- Silent Window Title (Zero-Width Space) prevents Android from announcing the first TextView twice
+local SILENT_TITLE = "\226\128\139"
 
 local function createFullScreenDialog(contentView)
   local dlg = Dialog(ctx, android.R.style.Theme_DeviceDefault_NoActionBar)
+  pcall(function() dlg.setTitle(SILENT_TITLE) end)
   dlg.setContentView(contentView)
   dlg.setCancelable(false)
   pcall(function()
     local win = dlg.getWindow()
+    win.setTitle(SILENT_TITLE)
     win.setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
     win.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
     win.setGravity(Gravity.BOTTOM)
     win.setBackgroundDrawableResource(android.R.color.black)
   end)
   dlg.show()
-  pcall(function()
-    local win = dlg.getWindow()
-    win.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
-  end)
   return dlg
 end
 
@@ -136,6 +138,8 @@ local function showChoiceDialog(items, checkedIdx, onPicked)
   builder.setNegativeButton("Cancel", nil)
   local dlg = builder.create()
   pcall(function()
+    dlg.setTitle(SILENT_TITLE)
+    dlg.getWindow().setTitle(SILENT_TITLE)
     dlg.getWindow().setType(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY)
   end)
   dlg.show()
@@ -193,7 +197,7 @@ local function stopResultPlayer(playBtn)
 end
 
 -- ==========================================
--- AUDIO DUCKING SETTINGS SCREEN
+-- AUDIO DUCKING SETTINGS SCREEN (SCROLLABLE)
 -- ==========================================
 local function openDuckingSettingsDialog()
   local dsDlg = nil
@@ -214,45 +218,190 @@ local function openDuckingSettingsDialog()
       gravity = "center",
       layout_width = "fill",
       layout_height = "wrap",
-      paddingBottom = "12dp"
+      paddingBottom = "10dp"
     },
     {
-      LinearLayout,
-      orientation = "vertical",
+      ScrollView,
       layout_width = "fill",
       layout_height = "0dp",
       layout_weight = "1",
-      gravity = "center",
       {
-        Button,
-        id = "btnDuckPct",
-        text = "Audio Ducking: " .. duckPct .. "%",
+        LinearLayout,
+        orientation = "vertical",
         layout_width = "fill",
         layout_height = "wrap",
-        layout_marginBottom = "10dp"
-      },
-      {
-        Button,
-        id = "btnSilenceDur",
-        text = "Silence Duration: " .. formatSec(silenceMs),
-        layout_width = "fill",
-        layout_height = "wrap",
-        layout_marginBottom = "10dp"
-      },
-      {
-        Button,
-        id = "btnFadeDown",
-        text = "Fade Down (Slow Down): " .. formatSec(fadeDownMs),
-        layout_width = "fill",
-        layout_height = "wrap",
-        layout_marginBottom = "10dp"
-      },
-      {
-        Button,
-        id = "btnFadeUp",
-        text = "Fade Up (Speed Up): " .. formatSec(fadeUpMs),
-        layout_width = "fill",
-        layout_height = "wrap"
+        padding = "4dp",
+
+        -- 1. Presets
+        {
+          Button,
+          id = "btnPresets",
+          text = "1-Tap Presets (Quick Modes)",
+          layout_width = "fill",
+          layout_height = "wrap"
+        },
+        {
+          TextView,
+          text = "Apply ready-made professional settings for Storytelling, Podcast, or Fast Shorts.",
+          textSize = "12sp",
+          textColor = "#AAAAAA",
+          layout_width = "fill",
+          layout_height = "wrap",
+          paddingBottom = "12dp"
+        },
+
+        -- 2. Audio Ducking %
+        {
+          Button,
+          id = "btnDuckPct",
+          text = "Audio Ducking: " .. duckPct .. "%",
+          layout_width = "fill",
+          layout_height = "wrap"
+        },
+        {
+          TextView,
+          text = "Controls how low background music drops while you speak. Lower value makes voice clearer.",
+          textSize = "12sp",
+          textColor = "#AAAAAA",
+          layout_width = "fill",
+          layout_height = "wrap",
+          paddingBottom = "12dp"
+        },
+
+        -- 3. Voice Sensitivity
+        {
+          Button,
+          id = "btnSensitivity",
+          text = "Voice Sensitivity: " .. getSensitivityLabel(voiceThreshold),
+          layout_width = "fill",
+          layout_height = "wrap"
+        },
+        {
+          TextView,
+          text = "Controls how easily your voice is detected. Use High for quiet voice or Low for noisy rooms.",
+          textSize = "12sp",
+          textColor = "#AAAAAA",
+          layout_width = "fill",
+          layout_height = "wrap",
+          paddingBottom = "12dp"
+        },
+
+        -- 4. Silence Duration
+        {
+          Button,
+          id = "btnSilenceDur",
+          text = "Silence Duration: " .. formatSec(silenceMs),
+          layout_width = "fill",
+          layout_height = "wrap"
+        },
+        {
+          TextView,
+          text = "How long you must pause before background music rises back up during speech breaks.",
+          textSize = "12sp",
+          textColor = "#AAAAAA",
+          layout_width = "fill",
+          layout_height = "wrap",
+          paddingBottom = "12dp"
+        },
+
+        -- 5. Fade Down
+        {
+          Button,
+          id = "btnFadeDown",
+          text = "Fade Down (Duck Speed): " .. formatSec(fadeDownMs),
+          layout_width = "fill",
+          layout_height = "wrap"
+        },
+        {
+          TextView,
+          text = "How fast music lowers when you start speaking. 0.1 sec gives instant ducking.",
+          textSize = "12sp",
+          textColor = "#AAAAAA",
+          layout_width = "fill",
+          layout_height = "wrap",
+          paddingBottom = "12dp"
+        },
+
+        -- 6. Fade Up
+        {
+          Button,
+          id = "btnFadeUp",
+          text = "Fade Up (Recovery Speed): " .. formatSec(fadeUpMs),
+          layout_width = "fill",
+          layout_height = "wrap"
+        },
+        {
+          TextView,
+          text = "How smoothly music returns to normal volume when you pause or finish speaking.",
+          textSize = "12sp",
+          textColor = "#AAAAAA",
+          layout_width = "fill",
+          layout_height = "wrap",
+          paddingBottom = "12dp"
+        },
+
+        -- 7. Intro Fade-In
+        {
+          Button,
+          id = "btnIntroFadeIn",
+          text = "Intro Fade-In: " .. formatSec(introFadeInMs),
+          layout_width = "fill",
+          layout_height = "wrap"
+        },
+        {
+          TextView,
+          text = "Music gradually rises from silence at the beginning before your voice starts.",
+          textSize = "12sp",
+          textColor = "#AAAAAA",
+          layout_width = "fill",
+          layout_height = "wrap",
+          paddingBottom = "12dp"
+        },
+
+        -- 8. Outro Duration
+        {
+          Button,
+          id = "btnOutroDur",
+          text = "Outro Music Duration: " .. math.floor(outroDurMs / 1000) .. " sec",
+          layout_width = "fill",
+          layout_height = "wrap"
+        },
+        {
+          TextView,
+          text = "How long music continues playing at normal volume after your voice ends.",
+          textSize = "12sp",
+          textColor = "#AAAAAA",
+          layout_width = "fill",
+          layout_height = "wrap",
+          paddingBottom = "12dp"
+        },
+
+        -- 9. Outro Fade-Out
+        {
+          Button,
+          id = "btnOutroFadeOut",
+          text = "Outro Fade-Out: " .. formatSec(outroFadeOutMs),
+          layout_width = "fill",
+          layout_height = "wrap"
+        },
+        {
+          TextView,
+          text = "Music smoothly fades down to complete silence at the very end of the audio.",
+          textSize = "12sp",
+          textColor = "#AAAAAA",
+          layout_width = "fill",
+          layout_height = "wrap",
+          paddingBottom = "14dp"
+        },
+
+        -- 10. Reset
+        {
+          Button,
+          id = "btnResetDefaults",
+          text = "Reset All Settings to Default",
+          layout_width = "fill",
+          layout_height = "wrap"
+        }
       }
     },
     {
@@ -267,6 +416,42 @@ local function openDuckingSettingsDialog()
 
   local view = loadlayout(layout, ids)
 
+  local function refreshDuckingButtons()
+    ids.btnDuckPct.setText("Audio Ducking: " .. duckPct .. "%")
+    ids.btnSensitivity.setText("Voice Sensitivity: " .. getSensitivityLabel(voiceThreshold))
+    ids.btnSilenceDur.setText("Silence Duration: " .. formatSec(silenceMs))
+    ids.btnFadeDown.setText("Fade Down (Duck Speed): " .. formatSec(fadeDownMs))
+    ids.btnFadeUp.setText("Fade Up (Recovery Speed): " .. formatSec(fadeUpMs))
+    ids.btnIntroFadeIn.setText("Intro Fade-In: " .. formatSec(introFadeInMs))
+    ids.btnOutroDur.setText("Outro Music Duration: " .. math.floor(outroDurMs / 1000) .. " sec")
+    ids.btnOutroFadeOut.setText("Outro Fade-Out: " .. formatSec(outroFadeOutMs))
+  end
+
+  ids.btnPresets.onClick = function()
+    local labels = {
+      "Storytelling (Balanced & Smooth)",
+      "Podcast (Clear Voice & Instant Duck)",
+      "Fast Shorts / Reels (Quick Transitions)"
+    }
+    showChoiceDialog(labels, -1, function(idx)
+      if idx == 1 then
+        duckPct, voiceThreshold, silenceMs, fadeDownMs, fadeUpMs = 20, 450, 500, 300, 600
+        introFadeInMs, outroDurMs, outroFadeOutMs = 1500, 5000, 2000
+        toast("Storytelling preset applied")
+      elseif idx == 2 then
+        duckPct, voiceThreshold, silenceMs, fadeDownMs, fadeUpMs = 15, 450, 1000, 100, 600
+        introFadeInMs, outroDurMs, outroFadeOutMs = 1000, 3000, 1500
+        toast("Podcast preset applied")
+      elseif idx == 3 then
+        duckPct, voiceThreshold, silenceMs, fadeDownMs, fadeUpMs = 30, 450, 200, 100, 300
+        introFadeInMs, outroDurMs, outroFadeOutMs = 1000, 3000, 1000
+        toast("Fast Shorts preset applied")
+      end
+      saveDuckingPrefs()
+      refreshDuckingButtons()
+    end)
+  end
+
   ids.btnDuckPct.onClick = function()
     local vals = {10, 20, 30, 40, 50, 60, 70, 80}
     local labels = {}
@@ -278,8 +463,21 @@ local function openDuckingSettingsDialog()
     showChoiceDialog(labels, checked, function(idx)
       duckPct = vals[idx]
       saveDuckingPrefs()
-      ids.btnDuckPct.setText("Audio Ducking: " .. duckPct .. "%")
-      speak("Audio ducking " .. duckPct .. " percent")
+      refreshDuckingButtons()
+    end)
+  end
+
+  ids.btnSensitivity.onClick = function()
+    local vals = {250, 450, 750}
+    local labels = {"High (Best for Quiet Voice)", "Medium (Default)", "Low (Best for Noisy Room)"}
+    local checked = 1
+    for i, v in ipairs(vals) do
+      if v == voiceThreshold then checked = i - 1 end
+    end
+    showChoiceDialog(labels, checked, function(idx)
+      voiceThreshold = vals[idx]
+      saveDuckingPrefs()
+      refreshDuckingButtons()
     end)
   end
 
@@ -293,14 +491,13 @@ local function openDuckingSettingsDialog()
     showChoiceDialog(labels, checked, function(idx)
       silenceMs = vals[idx]
       saveDuckingPrefs()
-      ids.btnSilenceDur.setText("Silence Duration: " .. formatSec(silenceMs))
-      speak("Silence duration " .. formatSec(silenceMs))
+      refreshDuckingButtons()
     end)
   end
 
   ids.btnFadeDown.onClick = function()
     local vals = {100, 300, 500, 1000}
-    local labels = {"Fast (0.1 sec)", "Medium (0.3 sec - Default)", "Smooth (0.5 sec)", "Slow (1.0 sec)"}
+    local labels = {"Instant (0.1 sec)", "Medium (0.3 sec - Default)", "Smooth (0.5 sec)", "Slow (1.0 sec)"}
     local checked = 1
     for i, v in ipairs(vals) do
       if v == fadeDownMs then checked = i - 1 end
@@ -308,8 +505,7 @@ local function openDuckingSettingsDialog()
     showChoiceDialog(labels, checked, function(idx)
       fadeDownMs = vals[idx]
       saveDuckingPrefs()
-      ids.btnFadeDown.setText("Fade Down (Slow Down): " .. formatSec(fadeDownMs))
-      speak("Fade down " .. formatSec(fadeDownMs))
+      refreshDuckingButtons()
     end)
   end
 
@@ -323,18 +519,71 @@ local function openDuckingSettingsDialog()
     showChoiceDialog(labels, checked, function(idx)
       fadeUpMs = vals[idx]
       saveDuckingPrefs()
-      ids.btnFadeUp.setText("Fade Up (Speed Up): " .. formatSec(fadeUpMs))
-      speak("Fade up " .. formatSec(fadeUpMs))
+      refreshDuckingButtons()
     end)
+  end
+
+  ids.btnIntroFadeIn.onClick = function()
+    local vals = {1000, 1500, 2000, 3000}
+    local labels = {"1.0 sec (Default)", "1.5 sec", "2.0 sec", "3.0 sec"}
+    local checked = 0
+    for i, v in ipairs(vals) do
+      if v == introFadeInMs then checked = i - 1 end
+    end
+    showChoiceDialog(labels, checked, function(idx)
+      introFadeInMs = vals[idx]
+      saveDuckingPrefs()
+      refreshDuckingButtons()
+    end)
+  end
+
+  ids.btnOutroDur.onClick = function()
+    local vals = {3000, 5000, 7000, 10000}
+    local labels = {"3 sec", "5 sec (Default)", "7 sec", "10 sec"}
+    local checked = 1
+    for i, v in ipairs(vals) do
+      if v == outroDurMs then checked = i - 1 end
+    end
+    showChoiceDialog(labels, checked, function(idx)
+      outroDurMs = vals[idx]
+      saveDuckingPrefs()
+      refreshDuckingButtons()
+    end)
+  end
+
+  ids.btnOutroFadeOut.onClick = function()
+    local vals = {1000, 1500, 2000, 3000}
+    local labels = {"1.0 sec", "1.5 sec", "2.0 sec (Default)", "3.0 sec"}
+    local checked = 2
+    for i, v in ipairs(vals) do
+      if v == outroFadeOutMs then checked = i - 1 end
+    end
+    showChoiceDialog(labels, checked, function(idx)
+      outroFadeOutMs = vals[idx]
+      saveDuckingPrefs()
+      refreshDuckingButtons()
+    end)
+  end
+
+  ids.btnResetDefaults.onClick = function()
+    duckPct = 20
+    voiceThreshold = 450
+    silenceMs = 500
+    fadeDownMs = 300
+    fadeUpMs = 600
+    introFadeInMs = 1000
+    outroDurMs = 5000
+    outroFadeOutMs = 2000
+    saveDuckingPrefs()
+    refreshDuckingButtons()
+    toast("Settings reset to default")
   end
 
   ids.btnDsBack.onClick = function()
     if dsDlg then dsDlg.dismiss() end
-    speak("Main screen")
   end
 
   dsDlg = createFullScreenDialog(view)
-  speak("Audio Ducking Settings")
 end
 
 -- ==========================================
@@ -351,8 +600,9 @@ local function buildDiagnosticReport()
          "Android: " .. androidVer .. "\n" ..
          "Cache Status: " .. cacheOk .. "\n" ..
          "Voice Vol: " .. mainVolPct .. "% | Music Vol: " .. bgVolPct .. "%\n" ..
-         "Ducking: " .. duckPct .. "% | Silence: " .. formatSec(silenceMs) .. "\n" ..
-         "Fade Down: " .. formatSec(fadeDownMs) .. " | Fade Up: " .. formatSec(fadeUpMs) .. "\n" ..
+         "Ducking: " .. duckPct .. "% | Sensitivity: " .. getSensitivityLabel(voiceThreshold) .. "\n" ..
+         "Silence: " .. formatSec(silenceMs) .. " | Fade Down: " .. formatSec(fadeDownMs) .. " | Fade Up: " .. formatSec(fadeUpMs) .. "\n" ..
+         "Intro Fade-In: " .. formatSec(introFadeInMs) .. " | Outro: " .. math.floor(outroDurMs / 1000) .. "s | Fade-Out: " .. formatSec(outroFadeOutMs) .. "\n" ..
          "Audio Selected: " .. mainAudioName .. "\n" ..
          "BG Music Selected: " .. bgMusicName .. "\n\n" ..
          "--- Logs / Errors ---\n" .. logText
@@ -442,7 +692,6 @@ local function openReportDialog(settingsDlg)
       local cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
       cm.setPrimaryClip(ClipData.newPlainText("Diagnostic Report", reportText))
     end)
-    speak("Report copied")
     toast("Report copied")
   end
 
@@ -460,11 +709,9 @@ local function openReportDialog(settingsDlg)
 
   ids.btnRepBack.onClick = function()
     if repDlg then repDlg.dismiss() end
-    speak("Settings")
   end
 
   repDlg = createFullScreenDialog(view)
-  speak("Diagnostic Report")
 end
 
 -- ==========================================
@@ -519,11 +766,9 @@ local function openDescriptionDialog()
   local view = loadlayout(layout, ids)
   ids.btnDescBack.onClick = function()
     if descDlg then descDlg.dismiss() end
-    speak("Settings")
   end
 
   descDlg = createFullScreenDialog(view)
-  speak("Extension Description")
 end
 
 -- ==========================================
@@ -616,7 +861,6 @@ local function openAboutSupportDialog(settingsDlg)
       local cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE)
       cm.setPrimaryClip(ClipData.newPlainText("WhatsApp", WHATSAPP_LOCAL))
     end)
-    speak("WhatsApp number copied")
     toast("Copied: " .. WHATSAPP_LOCAL)
   end
 
@@ -633,11 +877,9 @@ local function openAboutSupportDialog(settingsDlg)
 
   ids.btnAboutBack.onClick = function()
     if aboutDlg then aboutDlg.dismiss() end
-    speak("Settings")
   end
 
   aboutDlg = createFullScreenDialog(view)
-  speak("About and Support")
 end
 
 -- ==========================================
@@ -720,11 +962,9 @@ local function openSettingsDialog()
 
   ids.btnSettingsBack.onClick = function()
     if settingsDlg then settingsDlg.dismiss() end
-    speak("Main screen")
   end
 
   settingsDlg = createFullScreenDialog(view)
-  speak("Settings")
 end
 
 -- ==========================================
@@ -784,7 +1024,6 @@ end
 local function openAudioPicker(onSelected)
   local files = getAllAudioFiles()
   if #files == 0 then
-    speak("No audio files found")
     toast("No audio files found")
     return
   end
@@ -799,6 +1038,16 @@ local function openAudioPicker(onSelected)
     layout_height = "fill",
     padding = "10dp",
     backgroundColor = "#121212",
+    {
+      TextView,
+      text = "Select Audio File",
+      textSize = "21sp",
+      textColor = "#00E676",
+      gravity = "center",
+      layout_width = "fill",
+      layout_height = "wrap",
+      paddingBottom = "8dp"
+    },
     {
       ListView,
       id = "audioListView",
@@ -867,13 +1116,12 @@ local function openAudioPicker(onSelected)
   ids.btnPickerCancel.onClick = function()
     stopPreview()
     if pickerDialog then pickerDialog.dismiss() end
-    speak("Cancelled")
   end
 
   ids.btnPickerDone.onClick = function()
     stopPreview()
     if selectedIndex == -1 then
-      speak("Please select an audio file first")
+      toast("Please select an audio file first")
       return
     end
     local chosen = files[selectedIndex]
@@ -887,9 +1135,9 @@ end
 -- ==========================================
 -- MAIN UI LAYOUT
 -- Top: Extension Name + Status
--- Middle: Info / Progress / Duration
+-- Middle: Progress / Duration
 -- Bottom Row 1: Audio, BG Music, Voice 100%, Music 50%
--- Bottom Row 2: Ducking, Create, Settings, Close
+-- Bottom Row 2: Ducking Settings, Create, Settings, Close
 -- ==========================================
 local ui = {}
 local mainLayout = {
@@ -919,8 +1167,6 @@ local mainLayout = {
     textSize = "16sp",
     textColor = "#FFFFFF",
     gravity = "center",
-    focusable = true,
-    focusableInTouchMode = true,
     layout_width = "fill",
     layout_height = "wrap",
     paddingBottom = "10dp"
@@ -936,17 +1182,6 @@ local mainLayout = {
     gravity = "center",
     padding = "12dp",
     backgroundColor = "#1E1E1E",
-    {
-      TextView,
-      id = "txtSelectedInfo",
-      text = "Audio: None\nBG Music: None\nVoice: 100% | Music: 50%",
-      textSize = "14sp",
-      textColor = "#CCCCCC",
-      gravity = "center",
-      layout_width = "fill",
-      layout_height = "wrap",
-      paddingBottom = "12dp"
-    },
     {
       TextView,
       id = "txtCenterProgress",
@@ -1021,7 +1256,7 @@ local mainLayout = {
       }
     },
 
-    -- Row 2: Audio Ducking, Create, Settings, Close
+    -- Row 2: Ducking Settings, Create, Settings, Close
     {
       LinearLayout,
       orientation = "horizontal",
@@ -1031,7 +1266,7 @@ local mainLayout = {
       {
         Button,
         id = "btnDucking",
-        text = "Ducking",
+        text = "Ducking Settings",
         layout_width = "0dp",
         layout_weight = "1",
         layout_height = "wrap"
@@ -1122,14 +1357,6 @@ local mainLayout = {
 
 local rootView = loadlayout(mainLayout, ui)
 
-local function refreshSelectedInfo()
-  ui.txtSelectedInfo.setText(
-    "Audio: " .. mainAudioName ..
-    "\nBG Music: " .. bgMusicName ..
-    "\nVoice: " .. mainVolPct .. "% | Music: " .. bgVolPct .. "%"
-  )
-end
-
 -- ==========================================
 -- BUTTON EVENTS
 -- ==========================================
@@ -1138,9 +1365,7 @@ ui.btnSelectAudio.onClick = function()
   openAudioPicker(function(path, name)
     mainAudioPath = path
     mainAudioName = name
-    refreshSelectedInfo()
     ui.txtStatus.setText("Status: Audio selected")
-    speak("Audio selected")
   end)
 end
 
@@ -1149,9 +1374,7 @@ ui.btnSelectBg.onClick = function()
   openAudioPicker(function(path, name)
     bgMusicPath = path
     bgMusicName = name
-    refreshSelectedInfo()
     ui.txtStatus.setText("Status: Background music selected")
-    speak("Background music selected")
   end)
 end
 
@@ -1160,8 +1383,6 @@ ui.btnMainVol.onClick = function()
   openVolumePicker(mainVolPct, 100, function(pct)
     mainVolPct = pct
     ui.btnMainVol.setText("Voice " .. pct .. "%")
-    refreshSelectedInfo()
-    speak("Voice volume " .. pct .. " percent")
   end)
 end
 
@@ -1170,8 +1391,6 @@ ui.btnBgVol.onClick = function()
   openVolumePicker(bgVolPct, 50, function(pct)
     bgVolPct = pct
     ui.btnBgVol.setText("Music " .. pct .. "%")
-    refreshSelectedInfo()
-    speak("Music volume " .. pct .. " percent")
   end)
 end
 
@@ -1201,8 +1420,8 @@ local function updateStepProgress(rawPct, msg)
 end
 
 -- ==========================================
--- FAST & SAFE AUTO-DUCKING ENGINE
--- (1.5s Intro + Custom Ducking/Silence/FadeDown/FadeUp + 1.5s Outro)
+-- FAST & PROFESSIONAL AUTO-DUCKING ENGINE
+-- Sequence: Smooth Intro Fade-In -> Instant Ducking & Pause Recovery -> Custom Outro -> Smooth Fade-Out
 -- ==========================================
 local function cleanupTemp()
   pcall(function() File(tempMainPcm).delete() end)
@@ -1359,28 +1578,33 @@ local function mixStepByStep(mBytes, mSr, mCh, bBytes, bSr, bCh)
     addLog("Mix open error: " .. tostring(openErr))
     ui.txtCenterProgress.setVisibility(View.GONE)
     ui.txtStatus.setText("Status: Error - " .. tostring(openErr))
-    speak("Mixing error")
     return
   end
 
-  -- Voice default 100% = 1.0x (clean, no distortion); Music default 50% = 1.0x
+  -- Voice default 100% = 1.0x; Music default 50% = 1.0x
   local mGain = mainVolPct / 100.0
   local bGain = bgVolPct / 50.0
   local mFrameSize = mCh * 2
   local bFrameSize = bCh * 2
   local totalMainFrames = math.floor(mBytes / mFrameSize)
 
-  local padFrames = math.floor(mSr * 1.5)
-  local mainStartFrame = padFrames
-  local mainEndFrame = padFrames + totalMainFrames
-  local totalOutFrames = padFrames + totalMainFrames + padFrames
+  -- Timeline Frames: Intro Fade-In + 0.5s Hold -> Main Voice -> Outro Hold -> Outro Fade-Out
+  local introFadeFrames = math.floor(mSr * (introFadeInMs / 1000.0))
+  local introHoldFrames = math.floor(mSr * 0.5)
+  local mainStartFrame = introFadeFrames + introHoldFrames
+  local mainEndFrame = mainStartFrame + totalMainFrames
+
+  local outroHoldFrames = math.floor(mSr * (outroDurMs / 1000.0))
+  local outroFadeFrames = math.floor(mSr * (outroFadeOutMs / 1000.0))
+  local outroFadeStartFrame = mainEndFrame + outroHoldFrames
+  local totalOutFrames = outroFadeStartFrame + outroFadeFrames
 
   local winMs = 25
   local winFrames = math.max(1, math.floor(mSr * (winMs / 1000.0)))
   local srRatio = bSr / mSr
 
   -- User-configured Ducking Parameters
-  local threshold = 450
+  local threshold = voiceThreshold
   local duckFloor = duckPct / 100.0
   local silenceWinCount = math.max(1, math.floor(silenceMs / winMs))
   local fadeDownStep = (1.0 - duckFloor) / math.max(1, fadeDownMs / winMs)
@@ -1458,15 +1682,18 @@ local function mixStepByStep(mBytes, mSr, mCh, bBytes, bSr, bCh)
           framesHere = math.min(winFrames, totalOutFrames - outFramePos)
           for i = 1, framesHere do mainSamples[i] = 0 end
           avgAmp = 0
+          holdWindows = 0 -- Recover immediately once voice ends
         end
 
         if framesHere > 0 then
           local bRaw, bgFramesNeeded = readBgChunk(framesHere)
 
-          if avgAmp > threshold then
-            holdWindows = silenceWinCount
-          elseif holdWindows > 0 then
-            holdWindows = holdWindows - 1
+          if outFramePos >= mainStartFrame and outFramePos < mainEndFrame then
+            if avgAmp > threshold then
+              holdWindows = silenceWinCount
+            elseif holdWindows > 0 then
+              holdWindows = holdWindows - 1
+            end
           end
 
           if holdWindows > 0 then
@@ -1475,9 +1702,19 @@ local function mixStepByStep(mBytes, mSr, mCh, bBytes, bSr, bCh)
             currentDuck = math.min(1.0, currentDuck + fadeUpStep)
           end
 
-          local bgScale = bGain * currentDuck
+          local baseBgScale = bGain * currentDuck
           local outChunk = {}
           for i = 1, framesHere do
+            local gFrame = outFramePos + (i - 1)
+            local envGain = 1.0
+            if gFrame < introFadeFrames and introFadeFrames > 0 then
+              envGain = gFrame / introFadeFrames
+            elseif gFrame >= outroFadeStartFrame and outroFadeFrames > 0 then
+              local rem = totalOutFrames - gFrame
+              envGain = rem / outroFadeFrames
+              if envGain < 0.0 then envGain = 0.0 end
+            end
+
             local bIdx = math.floor((i - 1) * srRatio)
             if bIdx >= bgFramesNeeded then bIdx = bgFramesNeeded - 1 end
             local bPos = (bIdx * bFrameSize) + 1
@@ -1488,7 +1725,7 @@ local function mixStepByStep(mBytes, mSr, mCh, bBytes, bSr, bCh)
               bs = math.floor((bs + bs2) * 0.5)
             end
 
-            local mixed = (mainSamples[i] * mGain) + (bs * bgScale)
+            local mixed = (mainSamples[i] * mGain) + (bs * baseBgScale * envGain)
             if mixed > 32767 then mixed = 32767
             elseif mixed < -32768 then mixed = -32768 end
             outChunk[i] = string.pack("<i2", math.floor(mixed))
@@ -1509,7 +1746,6 @@ local function mixStepByStep(mBytes, mSr, mCh, bBytes, bSr, bCh)
       addLog("Mix tick error: " .. tostring(mixErr))
       ui.txtCenterProgress.setVisibility(View.GONE)
       ui.txtStatus.setText("Status: Error - " .. tostring(mixErr))
-      speak("Mixing error")
       return
     end
 
@@ -1539,8 +1775,6 @@ local function mixStepByStep(mBytes, mSr, mCh, bBytes, bSr, bCh)
 
       ui.mainControlsBox.setVisibility(View.GONE)
       ui.resultControlsBox.setVisibility(View.VISIBLE)
-
-      speak("Audio generated")
     else
       local rawPct = 50 + math.floor((outFramePos / totalOutFrames) * 50)
       updateStepProgress(rawPct, "Applying audio ducking...")
@@ -1553,15 +1787,14 @@ local function mixStepByStep(mBytes, mSr, mCh, bBytes, bSr, bCh)
 end
 
 -- ==========================================
--- CREATE BUTTON CLICK (Auto-Focus on Status)
+-- CREATE BUTTON CLICK
 -- ==========================================
 ui.btnGenerate.onClick = function()
   if isProcessing then
-    speak("Processing in progress")
+    toast("Processing in progress")
     return
   end
   if not mainAudioPath or not bgMusicPath then
-    speak("Please select both Audio and Background Music first")
     toast("Select both Audio and Background Music first")
     return
   end
@@ -1579,16 +1812,12 @@ ui.btnGenerate.onClick = function()
   ui.txtStatus.setText("Status: 5% - Starting...")
   ui.txtCenterProgress.setText("Processing: 5%\nStarting...")
 
-  focusViewForJieshuo(ui.txtStatus)
-  speak("Processing started")
-
   local function onFail(err)
     cleanupTemp()
     isProcessing = false
     addLog("Decode fail: " .. tostring(err))
     ui.txtCenterProgress.setVisibility(View.GONE)
     ui.txtStatus.setText("Status: Error - " .. tostring(err))
-    speak("Error generating audio")
   end
 
   decodeStepByStep(mainAudioPath, tempMainPcm, 5, 25, "Decoding main audio...", function(mBytes, mSr, mCh)
@@ -1607,7 +1836,6 @@ ui.btnPlayPause.onClick = function()
     pcall(function() resultPlayer.pause() end)
     isResultPlaying = false
     ui.btnPlayPause.setText("Play")
-    speak("Paused")
   else
     if not resultPlayer then
       local okP, errP = pcall(function()
@@ -1670,12 +1898,11 @@ ui.btnSave.onClick = function()
   local ok, uriOrErr, savedPath = pcall(saveToStorage)
   if ok and uriOrErr then
     ui.txtStatus.setText("Status: Saved - " .. tostring(savedPath))
-    speak("Audio saved")
     toast("Saved: " .. tostring(savedPath))
   else
     addLog("Save error: " .. tostring(uriOrErr))
     ui.txtStatus.setText("Status: Save Error - " .. tostring(uriOrErr))
-    speak("Save failed")
+    toast("Save failed")
   end
 end
 
@@ -1692,7 +1919,6 @@ ui.btnShare.onClick = function()
     if not ok or not uriOrErr then
       addLog("Share save error: " .. tostring(uriOrErr))
       toast("Failed to prepare file for sharing")
-      speak("Share failed")
       return
     end
   end
@@ -1725,7 +1951,6 @@ local function closeExtension()
   stopResultPlayer(ui.btnPlayPause)
   cleanupTemp()
   if mainDialog then mainDialog.dismiss() end
-  speak("Closed")
 end
 
 ui.btnClose.onClick = closeExtension
@@ -1735,4 +1960,3 @@ ui.btnResultClose.onClick = closeExtension
 -- SHOW MAIN FULL-SCREEN DIALOG
 -- ==========================================
 mainDialog = createFullScreenDialog(rootView)
-speak(EXT_NAME)
